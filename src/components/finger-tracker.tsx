@@ -12,6 +12,7 @@ import {
   type TrackSample,
 } from "@/lib/finger-track";
 import { sampleHand } from "@/lib/sample-hand";
+import { openTrackingCamera } from "@/lib/tracking-camera";
 
 type Mode = "idle" | "starting" | "live" | "demo" | "error";
 type Lock = "searching" | "locked" | "curled";
@@ -256,14 +257,20 @@ export function FingerTracker() {
   async function ensureModel(): Promise<Landmarker> {
     if (landmarkerRef.current) return landmarkerRef.current;
     if (!loadingRef.current) {
-      loadingRef.current = createLandmarker().catch((error: unknown) => {
-        loadingRef.current = null;
+      const pending: Promise<Landmarker> = createLandmarker().then((landmarker) => {
+        if (loadingRef.current !== pending) {
+          landmarker.close();
+          throw new Error("Tracking was cancelled.");
+        }
+        landmarkerRef.current = landmarker;
+        return landmarker;
+      }).catch((error: unknown) => {
+        if (loadingRef.current === pending) loadingRef.current = null;
         throw error;
       });
+      loadingRef.current = pending;
     }
-    const landmarker = await loadingRef.current;
-    landmarkerRef.current = landmarker;
-    return landmarker;
+    return loadingRef.current;
   }
 
   function runDemo(): void {
@@ -294,28 +301,26 @@ export function FingerTracker() {
       if (cameraBlockedByPolicy()) throw new Error("blocked");
       const facing = facingRef.current;
       mirrorRef.current = facing === "user";
-      const streamPromise = navigator.mediaDevices.getUserMedia({
+      const stream = await openTrackingCamera(ensureModel, () => sessionRef.current === session, () => navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
           facingMode: facing,
           width: { ideal: 1280 },
           height: { ideal: 720 },
         },
-      });
-      const [stream] = await Promise.all([streamPromise, ensureModel()]);
+      }));
+      if (!stream) return;
+      // A newer attempt may start between the helper resolving and this continuation.
       if (sessionRef.current !== session) {
         for (const track of stream.getTracks()) track.stop();
         return;
       }
+      streamRef.current = stream;
       const video = videoRef.current;
       if (!video) throw new Error("missing video");
-      streamRef.current = stream;
       video.srcObject = stream;
       await video.play();
-      if (sessionRef.current !== session) {
-        releaseStream();
-        return;
-      }
+      if (sessionRef.current !== session) return;
       engineRef.current.reset();
       trailRef.current = [];
       sampleRef.current = null;
@@ -349,6 +354,7 @@ export function FingerTracker() {
       if (stream) {
         for (const track of stream.getTracks()) track.stop();
       }
+      loadingRef.current = null;
       landmarkerRef.current?.close();
       landmarkerRef.current = null;
     };
